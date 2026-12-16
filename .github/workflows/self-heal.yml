@@ -1,0 +1,43 @@
+name: Self-Healing / Triage Agent
+
+# Stands in for the "Self-healing / Triage Agent is been triggered" box.
+# Port calls this via workflow_dispatch when CI reports a failed test case.
+# It patches the known bug, pushes to the same PR branch (which re-triggers
+# ci.yml via the pull_request "synchronize" event), closing the loop.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "PR branch to patch, e.g. ai/DEMO-1"
+        required: true
+      jira_key:
+        description: "Jira ticket key"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  heal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Attempt fix
+        id: fix
+        run: |
+          python scripts/self_heal.py
+          echo "fixed=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push fix
+        if: steps.fix.outputs.fixed == '0'
+        run: |
+          git config user.name "triage-agent-bot"
+          git config user.email "triage-agent-bot@users.noreply.github.com"
+          git add app.py
+          git commit -m "${{ inputs.jira_key }}: self-heal - add missing age check" || echo "nothing to commit"
+          git push origin "${{ inputs.branch }}"
