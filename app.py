@@ -1,18 +1,19 @@
-"""Tiny signup validator used as the demo target for the Port.io workflow.
-
-Jira ticket DEMO-1 asks for an age check (must be 18+) to be added here.
-That check is intentionally missing so the QE step in the demo has a real
-failing test to catch, and the self-healing agent has a real bug to patch.
-"""
+"""Small calculator module used as the demo target for the Port.io workflow."""
 
 
-def validate_signup(payload):
-    email = payload.get("email", "")
-    age = payload.get("age", 0)
+def add(a, b):
+    return a + b
 
-    if "@" not in email:
-        raise ValueError("invalid email")
 
-    # TODO (DEMO-1): reject signups where age < 18
+def subtract(a, b):
+    return a - b
 
-    return True
+
+def multiply(a, b):
+    return a * b
+
+
+def divide(a, b):
+    if b == 0:
+        raise ZeroDivisionError("cannot divide by zero")
+    return a / b

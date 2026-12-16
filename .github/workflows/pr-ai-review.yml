@@ -1,0 +1,118 @@
+name: AI PR Review (Claude)
+
+# Implements the Port workflow diagram:
+#   PR opened/updated -> Claude writes an intent file from the ticket/PR +
+#   diff -> Claude generates test cases -> tests run -> if they pass, the
+#   PR is approved -> if they fail, a self-healing agent gets up to 2
+#   retries to fix it and re-run tests -> if still failing, escalate to
+#   human review instead of approving.
+#
+# The "ticket" Claude reads is currently the PR title/description (stand-in
+# until this repo is wired to read the real Jira ticket for the PR).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  ai-review:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Skip if this workflow made the last commit
+        id: guard
+        run: |
+          author="$(git log -1 --pretty=%an)"
+          if [ "$author" = "pr-ai-review-bot" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip == 'false'
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        if: steps.guard.outputs.skip == 'false'
+        run: pip install -r requirements.txt
+
+      - name: Claude writes the intent file
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          python scripts/write_intent.py \
+            --title "${{ github.event.pull_request.title }}" \
+            --body "${{ github.event.pull_request.body }}" \
+            --pr-number "${PR_NUMBER}"
+
+      - name: Claude generates test cases
+        if: steps.guard.outputs.skip == 'false'
+        run: python scripts/generate_test.py --pr-number "${PR_NUMBER}"
+
+      - name: Run tests, self-heal on failure (max 2 retries)
+        if: steps.guard.outputs.skip == 'false'
+        id: tests
+        run: |
+          set +e
+          attempt=0
+          max_retries=2
+          pytest -v > test_output.txt 2>&1
+          status=$?
+
+          while [ $status -ne 0 ] && [ $attempt -lt $max_retries ]; do
+            attempt=$((attempt + 1))
+            echo "::notice::Tests failed, self-healing attempt ${attempt}/${max_retries}"
+            python scripts/self_heal.py --test-output test_output.txt --attempt "${attempt}"
+            heal_status=$?
+            if [ $heal_status -ne 0 ]; then
+              echo "::notice::Self-healing agent could not produce a fix on attempt ${attempt}"
+              break
+            fi
+            pytest -v > test_output.txt 2>&1
+            status=$?
+          done
+
+          cat test_output.txt
+          echo "attempts=${attempt}" >> "$GITHUB_OUTPUT"
+          if [ $status -eq 0 ]; then
+            echo "result=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit intent file, generated tests, and any self-heal fix
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          git config user.name "pr-ai-review-bot"
+          git config user.email "pr-ai-review-bot@users.noreply.github.com"
+          git add intent/ tests/ app.py
+          git diff --cached --quiet || git commit -m "AI review: intent file, generated tests${{ steps.tests.outputs.attempts > 0 && ', self-heal fix' || '' }} for PR #${{ env.PR_NUMBER }}"
+          git push origin HEAD:${{ github.event.pull_request.head.ref }}
+
+      - name: Approve PR (tests passed)
+        if: steps.guard.outputs.skip == 'false' && steps.tests.outputs.result == 'passed'
+        run: |
+          gh pr review "${PR_NUMBER}" --approve \
+            --body "Automated review: Claude-generated tests passed (self-heal attempts: ${{ steps.tests.outputs.attempts }}). Approving."
+
+      - name: Escalate to human review (tests still failing)
+        if: steps.guard.outputs.skip == 'false' && steps.tests.outputs.result == 'failed'
+        run: |
+          gh pr edit "${PR_NUMBER}" --add-label "needs-human-review" || true
+          gh pr comment "${PR_NUMBER}" --body "Automated review: tests still failing after ${{ steps.tests.outputs.attempts }} self-healing attempt(s). Needs human review - see test_output.txt in the workflow run logs."
+          gh pr review "${PR_NUMBER}" --request-changes \
+            --body "Self-healing agent could not fix the failing tests within 2 retries. Flagging for human review."
